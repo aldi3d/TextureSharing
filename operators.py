@@ -96,28 +96,144 @@ def image_dirty_timer_call(fb_client, guivars):
 
 # function for the draw handler to capture the texture from the perspective of the camera
 class FrameStats:
-    """Rolling per-stage timing (ms) printed to the console every `interval` seconds."""
-    def __init__(self, name, interval=2.0):
+    """Per-sender timing. Averages are refreshed every `window` seconds into `snapshot`
+    (read by the viewport overlay and the Performance panel)."""
+    def __init__(self, name, sender_type="", window=0.5, log_interval=2.0):
         self.name = name
-        self.interval = interval
+        self.sender_type = sender_type
+        self.window = window
+        self.log_interval = log_interval
+        self.frames_total = 0
+        self.snapshot = None
+        self.last_log = time.perf_counter()
         self.reset()
 
     def reset(self):
         self.frames = 0
         self.totals = {}
+        self.worst = 0.0
         self.t0 = time.perf_counter()
 
     def add(self, stage, ms):
         self.totals[stage] = self.totals.get(stage, 0.0) + ms
 
-    def frame_done(self):
+    def frame_done(self, frame_ms, width, height, target_fps, log=False):
         self.frames += 1
-        elapsed = time.perf_counter() - self.t0
-        if elapsed >= self.interval:
-            fps = self.frames / elapsed
-            parts = " | ".join(f"{k} {v / self.frames:.2f}ms" for k, v in self.totals.items())
-            print(f"[TextureSharing] {self.name}: {fps:.1f} fps | {parts}")
-            self.reset()
+        self.frames_total += 1
+        self.worst = max(self.worst, frame_ms)
+        now = time.perf_counter()
+        elapsed = now - self.t0
+        if elapsed < self.window:
+            return
+        stages = {k: v / self.frames for k, v in self.totals.items()}
+        self.snapshot = {
+            "fps": self.frames / elapsed,
+            "stages": stages,
+            "total": sum(stages.values()),
+            "worst": self.worst,
+            "width": width,
+            "height": height,
+            "target_fps": target_fps,
+            "frames_total": self.frames_total,
+            "time": now,
+        }
+        if log and now - self.last_log >= self.log_interval:
+            parts = " | ".join(f"{k} {v:.2f}ms" for k, v in stages.items())
+            print(f"[TextureSharing] {self.name}: {self.snapshot['fps']:.1f} fps | {parts}")
+            self.last_log = now
+        self.reset()
+
+
+db_stats = {}  # dbID -> FrameStats
+db_refs = {}   # dbID -> CaptureRefs
+_overlay_handle = None
+
+
+def get_sender_stats(camera_name):
+    for st in db_stats.values():
+        if st.name == camera_name:
+            return st
+    return None
+
+
+def _fps_color(fps, target):
+    if target <= 0 or fps >= target * 0.95:
+        return (0.45, 0.9, 0.45, 1.0)   # green: on target
+    if fps >= target * 0.7:
+        return (1.0, 0.8, 0.3, 1.0)     # orange
+    return (1.0, 0.4, 0.4, 1.0)         # red
+
+
+def draw_stats_overlay():
+    """Viewport overlay (bottom-left) with live stats of every sender that has 'Show stats' on."""
+    import blf
+    context = bpy.context
+    if not db_stats or context.region is None:
+        return
+    ui = context.preferences.system.ui_scale
+    font = 0
+    size = 11 * ui
+    line_h = size * 1.45
+    x = 12 * ui
+    area = context.area
+    if area is not None:  # keep clear of the toolbar
+        for r in area.regions:
+            if r.type == 'TOOLS' and r.width > 1:
+                x += r.width
+    y = 12 * ui
+    blf.size(font, size)
+    blf.enable(font, blf.SHADOW)
+    blf.shadow(font, 3, 0.0, 0.0, 0.0, 0.9)
+    blf.shadow_offset(font, 1, -1)
+
+    grey = (0.85, 0.85, 0.85, 1.0)
+    white = (1.0, 1.0, 1.0, 1.0)
+    lines = []  # top-down
+    now = time.perf_counter()
+    for dbID, st in list(db_stats.items()):
+        refs = db_refs.get(dbID)
+        cam = refs.camera() if refs else None
+        if cam is None or not cam.TEXS_share.show_stats:
+            continue
+        if lines:
+            lines.append(("", None))
+        lines.append((f"{st.sender_type} > {st.name}", white))
+        snap = st.snapshot
+        if snap is None or now - snap["time"] > 2.0:
+            lines.append(("idle (no frames)", (0.7, 0.7, 0.7, 1.0)))
+            continue
+        tgt = snap["target_fps"]
+        lines.append((f"FPS          {snap['fps']:5.1f} / {tgt:.0f}", _fps_color(snap["fps"], tgt)))
+        for k, v in snap["stages"].items():
+            lines.append((f"{k.capitalize():<12} {v:6.2f} ms", grey))
+        budget = 1000.0 / tgt if tgt > 0 else 0.0
+        over = budget and snap["total"] > budget
+        lines.append((f"Total        {snap['total']:6.2f} ms" + (f"  (budget {budget:.1f})" if budget else ""),
+                      (1.0, 0.8, 0.3, 1.0) if over else white))
+        lines.append((f"Worst        {snap['worst']:6.2f} ms", grey))
+        lines.append((f"Resolution   {snap['width']} x {snap['height']}", grey))
+        lines.append((f"Frames       {snap['frames_total']}", grey))
+
+    for text, color in reversed(lines):
+        if color is not None:
+            blf.color(font, *color)
+            blf.position(font, x, y, 0)
+            blf.draw(font, text)
+        y += line_h
+    blf.disable(font, blf.SHADOW)
+
+
+def ensure_overlay():
+    global _overlay_handle
+    if _overlay_handle is None:
+        _overlay_handle = bpy.types.SpaceView3D.draw_handler_add(draw_stats_overlay, (), 'WINDOW', 'POST_PIXEL')
+
+
+def remove_overlay():
+    global _overlay_handle
+    if _overlay_handle is not None:
+        bpy.types.SpaceView3D.draw_handler_remove(_overlay_handle, 'WINDOW')
+        _overlay_handle = None
 
 
 def space_is_visible(context, space):
@@ -132,7 +248,10 @@ def space_is_visible(context, space):
 
 
 def redraw_timer_call(space, fps_getter, enabled_getter):
-    """Force the 3D view that drives a sender to redraw at scene fps (keeps Spout streaming while idle)."""
+    """Force the 3D view that drives a sender to redraw at the target fps (keeps Spout streaming
+    while idle). Schedules against an absolute clock so timer lateness does not lower the fps."""
+    state = {"next": time.perf_counter()}
+
     def tick():
         try:
             if not enabled_getter():
@@ -152,7 +271,12 @@ def redraw_timer_call(space, fps_getter, enabled_getter):
                     if area.type == 'VIEW_3D':
                         area.tag_redraw()
                         break
-        return 1.0 / max(1.0, fps_getter())
+        period = 1.0 / max(1.0, fps_getter())
+        now = time.perf_counter()
+        state["next"] += period
+        if state["next"] < now - period:  # fell far behind (e.g. blocked UI): resync
+            state["next"] = now + period
+        return max(0.0, state["next"] - now)
     return tick
 
 
@@ -184,11 +308,19 @@ class CaptureRefs:
         return camera, obj, scene, layer
 
 
+def sender_target_fps(guivars, scene):
+    if guivars.target_fps > 0:
+        return float(guivars.target_fps)
+    return scene.render.fps / scene.render.fps_base
+
+
 def stop_sender(dbID):
     """Remove the draw handler and release the sender (safe to call more than once)."""
     handle = db_drawHandle.pop(dbID, None)
     if handle is not None:
         bpy.types.SpaceView3D.draw_handler_remove(handle, 'WINDOW')
+    db_stats.pop(dbID, None)
+    db_refs.pop(dbID, None)
     sender = db_cameraInstances.pop(dbID, None)
     if sender is not None:
         sender.release()
@@ -248,10 +380,12 @@ def texshare_capture(refs, space, offscreen, spyphonSender, frame_metadata_buffe
     spyphonSender.send_texture(offscreen, dWIDTH, dHEIGHT, isFlipped)
 
     if stats is not None:
+        t_end = time.perf_counter()
         stats.add("render", (t_render - t_start) * 1000.0)
         for stage, ms in getattr(spyphonSender, "last_timings", {}).items():
             stats.add(stage, ms)
-        stats.frame_done()
+        stats.frame_done((t_end - t_start) * 1000.0, dWIDTH, dHEIGHT,
+                         sender_target_fps(guivars, scene), log=guivars.log_stats)
 
           
 # main function called when the settings 'enable' property is changed
@@ -310,7 +444,11 @@ def texshare_send(self, context):
 
         # collect all the arguments to pass to the draw handler
         refs = CaptureRefs(dbID, context.camera, context.object, myScene, myLayer)
-        args = (refs, mySpace, offscreen, fbSender, frame_metadata_buffer, FrameStats(context.camera.name))
+        stats = FrameStats(context.camera.name, guivars.streaming_type)
+        db_stats[dbID] = stats
+        db_refs[dbID] = refs
+        ensure_overlay()
+        args = (refs, mySpace, offscreen, fbSender, frame_metadata_buffer, stats)
         
         # frameHandler = frame_metadata(context.camera.name, frame_metadata_buffer)
         # bpy.app.handlers.depsgraph_update_post.append(frameHandler)
@@ -328,7 +466,10 @@ def texshare_send(self, context):
         if guivars.streaming_type == 'SPOUT':
             def scene_fps(r=refs):
                 scn = bpy.data.scenes.get(r.scene_name)
-                return scn.render.fps / scn.render.fps_base if scn else 30.0
+                cam = r.camera()
+                if scn is None or cam is None:
+                    return 30.0
+                return sender_target_fps(cam.TEXS_share, scn)
             def still_enabled(r=refs):
                 cam = r.camera()
                 return r.dbID in db_drawHandle and cam is not None and cam.TEXS_share.enable
@@ -497,6 +638,9 @@ def register():
         value.register()
 
 def unregister():
+    for dbID in list(db_drawHandle.keys()):
+        stop_sender(dbID)
+    remove_overlay()
     for cls in reversed(op_classes):
         bpy.utils.unregister_class(cls)
 

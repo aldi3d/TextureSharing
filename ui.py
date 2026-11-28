@@ -86,13 +86,41 @@ class TEXS_PT_camera_texshare( CameraButtonsPanel, Panel ):
             row = layout.row(align=True)
             row.prop_search(settings,'workspace',bpy.data,'workspaces',text='Shading')
 
-            col = layout.column()
 
-            sub = col.column(align=True)
-            sub.prop_search(settings,'scene',bpy.data,'scenes',text='Scene')
-            sub.prop_search(settings,'layer',bpy.data.scenes[settings.scene],'view_layers',text='Layer')
 
-            
+class TEXS_PT_camera_texshare_performance(CameraButtonsPanel, Panel):
+    """Live settings: separate sub-panel so they stay editable while streaming"""
+    bl_label = "Performance"
+    bl_parent_id = "TEXS_PT_camera_texshare"
+    COMPAT_ENGINES = TEXS_PT_camera_texshare.COMPAT_ENGINES
+
+    @classmethod
+    def poll(cls, context):
+        return super().poll(context) and context.camera.TEXS_share.streaming_type not in ('', None)
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        settings = context.camera.TEXS_share
+
+        col = layout.column(align=True)
+        if settings.streaming_type == 'SPOUT':
+            col.prop(settings, "target_fps", text="Target FPS")
+        col.prop(settings, "show_stats", text="Viewport Stats")
+        col.prop(settings, "log_stats", text="Console Log")
+
+        if settings.enable:
+            st = operators.get_sender_stats(context.camera.name)
+            if st is not None and st.snapshot:
+                snap = st.snapshot
+                box = layout.box()
+                col = box.column(align=True)
+                col.label(text=f"{snap['fps']:.1f} fps   total {snap['total']:.2f} ms", icon='TIME')
+                for k, v in snap['stages'].items():
+                    col.label(text=f"{k}: {v:.2f} ms")
+                col.label(text=f"{snap['width']} x {snap['height']}   frames {snap['frames_total']}")
+
+
 #######################################
 #  TEXSHARE RX PANEL                  #
 #######################################
@@ -202,12 +230,14 @@ classes = (
 
 def register():
     bpy.utils.register_class(TEXS_PT_camera_texshare)
+    bpy.utils.register_class(TEXS_PT_camera_texshare_performance)
     bpy.utils.register_class(TEXS_PT_Receiving)
     #if platform.startswith("darwin"):
     #    bpy.utils.register_class(TEXS_PT_Receiving)
 
 
 def unregister():
+    bpy.utils.unregister_class(TEXS_PT_camera_texshare_performance)
     bpy.utils.unregister_class(TEXS_PT_camera_texshare)
     bpy.utils.unregister_class(TEXS_PT_Receiving)
     #if platform.startswith("darwin"):

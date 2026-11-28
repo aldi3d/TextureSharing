@@ -148,6 +148,23 @@ class TEXS_PG_camera_texshare_settings(bpy.types.PropertyGroup):
         default= 0,
         description = "Show preview of shared texture inside viewport"
     )
+    target_fps : bpy.props.IntProperty(
+        name = "Target FPS",
+        default = 0,
+        min = 0,
+        soft_max = 120,
+        description = "Frames per second the sender tries to keep while the viewport is idle (Spout). 0 = use the scene frame rate"
+    )
+    show_stats : bpy.props.BoolProperty(
+        name = "Show stats",
+        default = 1,
+        description = "Show an fps / timing overlay for this sender in the 3D viewport"
+    )
+    log_stats : bpy.props.BoolProperty(
+        name = "Log stats",
+        default = 0,
+        description = "Print fps / timing of this sender to the system console every 2 seconds"
+    )
     steady_stream : bpy.props.BoolProperty(
         name ="Steady stream",
         default= 1,
