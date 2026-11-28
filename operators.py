@@ -156,13 +156,66 @@ def redraw_timer_call(space, fps_getter, enabled_getter):
     return tick
 
 
-def texshare_capture(self, context, camera, object, space, region, scene, layer, offscreen, spyphonSender, showPreview, isFlipped, frame_metadata_buffer, stats=None):
+class CaptureRefs:
+    """Blender data referenced by a sender, stored by NAME.
+
+    Python references to ID data (Camera, Object, Scene, ...) become invalid after undo,
+    file reload or deletion ("StructRNA of type Camera has been removed"), so they are
+    looked up again on every frame.
+    """
+    def __init__(self, dbID, camera, obj, scene, layer):
+        self.dbID = dbID
+        self.camera_name = camera.name
+        self.object_name = obj.name
+        self.scene_name = scene.name
+        self.layer_name = layer.name
+        self.stopping = False
+
+    def camera(self):
+        return bpy.data.cameras.get(self.camera_name)
+
+    def resolve(self):
+        camera = bpy.data.cameras.get(self.camera_name)
+        obj = bpy.data.objects.get(self.object_name)
+        scene = bpy.data.scenes.get(self.scene_name)
+        layer = scene.view_layers.get(self.layer_name) if scene else None
+        if camera is None or obj is None or scene is None or layer is None:
+            return None
+        return camera, obj, scene, layer
+
+
+def stop_sender(dbID):
+    """Remove the draw handler and release the sender (safe to call more than once)."""
+    handle = db_drawHandle.pop(dbID, None)
+    if handle is not None:
+        bpy.types.SpaceView3D.draw_handler_remove(handle, 'WINDOW')
+    sender = db_cameraInstances.pop(dbID, None)
+    if sender is not None:
+        sender.release()
+
+
+def texshare_capture(refs, space, offscreen, spyphonSender, frame_metadata_buffer, stats=None):
+    context = bpy.context
     # The handler fires for EVERY 3D view redraw. Only render once: in the target view if it
     # is on screen, otherwise in whichever view draws first in this redraw cycle.
     if context.space_data != space and space_is_visible(context, space):
         return
 
+    resolved = refs.resolve()
+    if resolved is None:
+        # camera / object / scene was deleted or renamed: stop this sender
+        # (deferred, a draw handler should not remove itself while drawing)
+        if not refs.stopping:
+            refs.stopping = True
+            print(f"[TextureSharing] '{refs.camera_name}' is gone, stopping sender.")
+            dbID = refs.dbID
+            bpy.app.timers.register(lambda: stop_sender(dbID), first_interval=0.0)
+        return
+    camera, object, scene, layer = resolved
+
     guivars = camera.TEXS_share
+    showPreview = guivars.preview
+    isFlipped = guivars.isflipped
     t_start = time.perf_counter()
 
     dWIDTH = guivars.capture_width
@@ -173,8 +226,6 @@ def texshare_capture(self, context, camera, object, space, region, scene, layer,
 
     projection_matrix = object.calc_matrix_camera(
         context.evaluated_depsgraph_get(), x=dWIDTH, y=dHEIGHT)
-
-    #bpy.data.screens['3DView'].areas[0].regions[0]
 
     offscreen.draw_view3d(
         scene,
@@ -258,7 +309,8 @@ def texshare_send(self, context):
         frame_metadata_buffer = FrameMetDataBuffer("test")
 
         # collect all the arguments to pass to the draw handler
-        args = (self, context, context.camera, context.object, mySpace, myRegion, myScene, myLayer, offscreen, fbSender, guivars.preview, guivars.isflipped, frame_metadata_buffer, FrameStats(context.camera.name))
+        refs = CaptureRefs(dbID, context.camera, context.object, myScene, myLayer)
+        args = (refs, mySpace, offscreen, fbSender, frame_metadata_buffer, FrameStats(context.camera.name))
         
         # frameHandler = frame_metadata(context.camera.name, frame_metadata_buffer)
         # bpy.app.handlers.depsgraph_update_post.append(frameHandler)
@@ -274,21 +326,19 @@ def texshare_send(self, context):
 
         # Spout has no steady-stream thread: keep the target view redrawing at scene fps
         if guivars.streaming_type == 'SPOUT':
-            cam = context.camera
-            def scene_fps(scn=myScene):
-                return scn.render.fps / scn.render.fps_base
-            def still_enabled(c=cam, i=dbID):
-                return c.TEXS_share.enable and i in db_drawHandle
+            def scene_fps(r=refs):
+                scn = bpy.data.scenes.get(r.scene_name)
+                return scn.render.fps / scn.render.fps_base if scn else 30.0
+            def still_enabled(r=refs):
+                cam = r.camera()
+                return r.dbID in db_drawHandle and cam is not None and cam.TEXS_share.enable
             tick = redraw_timer_call(mySpace, scene_fps, still_enabled)
             bpy.app.timers.register(tick)
         
     # if streaming has been disabled and my ID is still stored in the db
     if guivars.enable == 0 and dbID in db_drawHandle:
         #bpy.app.handlers.depsgraph_update_post.remove(db_frameHandle[dbID])
-        bpy.types.SpaceView3D.draw_handler_remove(db_drawHandle[dbID], 'WINDOW')
-        db_cameraInstances[dbID].release()
-        #removing my ID
-        db_drawHandle.pop(dbID, None)
+        stop_sender(dbID)
         dbID == "off"
     
     # store the database ID again inside the settings
