@@ -1,4 +1,5 @@
 import logging
+import time
 from argparse import ArgumentParser, Namespace
 from typing import Optional
 
@@ -21,6 +22,7 @@ class SpoutServer(FrameBufferSharingServer):
         self.ctx: Optional[SpoutGL.SpoutSender] = None
         self.width: int = 1920
         self.height: int = 1080
+        self.last_timings: dict = {}
 
     def setup(self):
         # setup spout
@@ -33,39 +35,33 @@ class SpoutServer(FrameBufferSharingServer):
     def send_texture(self, offscreen: gpu.types.GPUOffScreen, width: int, height: int, is_flipped: bool = False):
         if not self.ctx:
             return
-        
-        # Get texture from offscreen
+
         texture = offscreen.texture_color
-        
-        # Update dimensions
-        self.height = texture.height
         self.width = texture.width
-        
-        # Read texture data
+        self.height = texture.height
+
+        # GPU -> CPU readback (synchronous: waits for the GPU to finish the frame)
+        t0 = time.perf_counter()
         texture_data = texture.read()
-        
-        # Blender 5.2 corrected GPU buffer strides (89a0750); transpose legacy layouts only.
+        # Zero-copy view on the gpu.types.Buffer when possible
         flat_np = np.asarray(texture_data, dtype=np.uint8)
         if flat_np.strides[-1] != flat_np.itemsize:
+            # Blender < 5.2 exposed transposed buffer strides (fixed in 89a0750)
             flat_np = flat_np.transpose()
-        
-        # Reshape to image array (height, width, 4)
-        image_array = flat_np.reshape(self.height, self.width, 4)
-        
-        # Flip vertically if needed
-        if is_flipped:
-            image_array = np.flip(image_array, axis=0)
-        
-        # Flatten and make contiguous
-        pixels = np.ascontiguousarray(image_array.flatten())
-        
-        # Send image via SpoutGL
-        success = self.ctx.sendImage(pixels, self.width, self.height, GL_RGBA, False, 0)
-        
+        if not flat_np.flags.c_contiguous:
+            flat_np = np.ascontiguousarray(flat_np)
+        t1 = time.perf_counter()
+
+        # Let Spout do the vertical flip (bInvert) instead of copying in numpy
+        success = self.ctx.sendImage(flat_np, self.width, self.height, GL_RGBA, bool(is_flipped), 0)
+        t2 = time.perf_counter()
+
+        self.last_timings = {"read": (t1 - t0) * 1000.0, "send": (t2 - t1) * 1000.0}
+
         if not success:
             logging.warning("Could not send spout image.")
             return
-        
+
         # Indicate that a frame is ready to read
         self.ctx.setFrameSync(self.name)
 

@@ -95,8 +95,75 @@ def image_dirty_timer_call(fb_client, guivars):
 
 
 # function for the draw handler to capture the texture from the perspective of the camera
-def texshare_capture(self, context, camera, object, space, region, scene, layer, offscreen, spyphonSender, showPreview, isFlipped, frame_metadata_buffer):
+class FrameStats:
+    """Rolling per-stage timing (ms) printed to the console every `interval` seconds."""
+    def __init__(self, name, interval=2.0):
+        self.name = name
+        self.interval = interval
+        self.reset()
+
+    def reset(self):
+        self.frames = 0
+        self.totals = {}
+        self.t0 = time.perf_counter()
+
+    def add(self, stage, ms):
+        self.totals[stage] = self.totals.get(stage, 0.0) + ms
+
+    def frame_done(self):
+        self.frames += 1
+        elapsed = time.perf_counter() - self.t0
+        if elapsed >= self.interval:
+            fps = self.frames / elapsed
+            parts = " | ".join(f"{k} {v / self.frames:.2f}ms" for k, v in self.totals.items())
+            print(f"[TextureSharing] {self.name}: {fps:.1f} fps | {parts}")
+            self.reset()
+
+
+def space_is_visible(context, space):
+    """True if `space` belongs to an area of the screen currently shown in this window."""
+    screen = context.window.screen if context.window else None
+    if screen is None:
+        return False
+    for area in screen.areas:
+        if area.type == 'VIEW_3D' and area.spaces.active == space:
+            return True
+    return False
+
+
+def redraw_timer_call(space, fps_getter, enabled_getter):
+    """Force the 3D view that drives a sender to redraw at scene fps (keeps Spout streaming while idle)."""
+    def tick():
+        try:
+            if not enabled_getter():
+                return None
+        except ReferenceError:  # camera data removed / file reloaded
+            return None
+        tagged = False
+        for window in bpy.context.window_manager.windows:
+            for area in window.screen.areas:
+                if area.type == 'VIEW_3D' and area.spaces.active == space:
+                    area.tag_redraw()
+                    tagged = True
+        if not tagged:
+            # target view not on screen: redraw the first visible 3D view instead
+            for window in bpy.context.window_manager.windows:
+                for area in window.screen.areas:
+                    if area.type == 'VIEW_3D':
+                        area.tag_redraw()
+                        break
+        return 1.0 / max(1.0, fps_getter())
+    return tick
+
+
+def texshare_capture(self, context, camera, object, space, region, scene, layer, offscreen, spyphonSender, showPreview, isFlipped, frame_metadata_buffer, stats=None):
+    # The handler fires for EVERY 3D view redraw. Only render once: in the target view if it
+    # is on screen, otherwise in whichever view draws first in this redraw cycle.
+    if context.space_data != space and space_is_visible(context, space):
+        return
+
     guivars = camera.TEXS_share
+    t_start = time.perf_counter()
 
     dWIDTH = guivars.capture_width
     dHEIGHT = guivars.capture_height
@@ -118,6 +185,7 @@ def texshare_capture(self, context, camera, object, space, region, scene, layer,
         projection_matrix,
         do_color_management=applyCM,
         draw_background=not guivars.backgroundTransparent)
+    t_render = time.perf_counter()
 
     if showPreview:
         gpu.state.depth_test_set("NONE")
@@ -127,6 +195,12 @@ def texshare_capture(self, context, camera, object, space, region, scene, layer,
     #    spyphonSender.write_memory_buffer(camera.name, buffer, len(buffer))
 
     spyphonSender.send_texture(offscreen, dWIDTH, dHEIGHT, isFlipped)
+
+    if stats is not None:
+        stats.add("render", (t_render - t_start) * 1000.0)
+        for stage, ms in getattr(spyphonSender, "last_timings", {}).items():
+            stats.add(stage, ms)
+        stats.frame_done()
 
           
 # main function called when the settings 'enable' property is changed
@@ -184,7 +258,7 @@ def texshare_send(self, context):
         frame_metadata_buffer = FrameMetDataBuffer("test")
 
         # collect all the arguments to pass to the draw handler
-        args = (self, context, context.camera, context.object, mySpace, myRegion, myScene, myLayer, offscreen, fbSender, guivars.preview, guivars.isflipped, frame_metadata_buffer)
+        args = (self, context, context.camera, context.object, mySpace, myRegion, myScene, myLayer, offscreen, fbSender, guivars.preview, guivars.isflipped, frame_metadata_buffer, FrameStats(context.camera.name))
         
         # frameHandler = frame_metadata(context.camera.name, frame_metadata_buffer)
         # bpy.app.handlers.depsgraph_update_post.append(frameHandler)
@@ -197,6 +271,16 @@ def texshare_send(self, context):
         #db_frameHandle[dbID] = frameHandler
         db_drawHandle[dbID] = drawhandle
         db_cameraInstances[dbID] = fbSender
+
+        # Spout has no steady-stream thread: keep the target view redrawing at scene fps
+        if guivars.streaming_type == 'SPOUT':
+            cam = context.camera
+            def scene_fps(scn=myScene):
+                return scn.render.fps / scn.render.fps_base
+            def still_enabled(c=cam, i=dbID):
+                return c.TEXS_share.enable and i in db_drawHandle
+            tick = redraw_timer_call(mySpace, scene_fps, still_enabled)
+            bpy.app.timers.register(tick)
         
     # if streaming has been disabled and my ID is still stored in the db
     if guivars.enable == 0 and dbID in db_drawHandle:
