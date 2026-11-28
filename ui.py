@@ -109,6 +109,16 @@ class TEXS_PT_camera_texshare_performance(CameraButtonsPanel, Panel):
         col.prop(settings, "show_stats", text="Viewport Stats")
         col.prop(settings, "log_stats", text="Console Log")
 
+        scene = bpy.data.scenes.get(settings.scene) or context.scene
+        is_live = operators.live_mode_active(scene)
+        row = layout.row()
+        row.scale_y = 1.3
+        op = row.operator("textureshare.livemode",
+                          text="Live Mode: ON (click to restore)" if is_live else "Live Mode: OFF",
+                          icon='RENDER_ANIMATION' if is_live else 'PLAY',
+                          depress=is_live)
+        op.scene_name = scene.name
+
         if settings.enable:
             st = operators.get_sender_stats(context.camera.name)
             if st is not None and st.snapshot:

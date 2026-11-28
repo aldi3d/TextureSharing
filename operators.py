@@ -624,10 +624,88 @@ class TEXS_OT_DirUpdate(bpy.types.Operator):
                 value.update()
         return {'RUNNING_MODAL'}
 
+#######################################
+#  LIVE MODE PRESET                   #
+#######################################
+
+LIVE_BACKUP_KEY = "texs_live_mode_backup"
+
+# (data path relative to the scene, live value)
+LIVE_MODE_SETTINGS = (
+    ("render.use_simplify", True),
+    ("render.simplify_subdivision", 1),
+    ("render.simplify_child_particles", 0.2),
+    ("render.simplify_volumes", 0.25),
+    ("render.use_motion_blur", False),
+    ("eevee.taa_samples", 4),
+    ("eevee.use_raytracing", False),
+    ("eevee.use_shadow_jitter_viewport", False),
+    ("eevee.shadow_resolution_scale", 0.5),
+    ("eevee.shadow_ray_count", 1),
+    ("eevee.shadow_step_count", 2),
+    ("eevee.use_volumetric_shadows", False),
+    ("eevee.volumetric_tile_size", '16'),
+    ("eevee.volumetric_samples", 32),
+    ("sync_mode", 'FRAME_DROP'),
+)
+
+
+def _resolve_path(scene, path):
+    owner = scene
+    parts = path.split(".")
+    for part in parts[:-1]:
+        owner = getattr(owner, part)
+    return owner, parts[-1]
+
+
+def live_mode_active(scene):
+    return scene is not None and LIVE_BACKUP_KEY in scene
+
+
+class TEXS_OT_LiveMode(bpy.types.Operator):
+    """Toggle a lightweight EEVEE / playback preset for realtime streaming. Original settings are stored in the scene and restored when switched off"""
+    bl_idname = "textureshare.livemode"
+    bl_label = "Live Mode"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    scene_name: bpy.props.StringProperty()
+
+    def execute(self, context):
+        scene = bpy.data.scenes.get(self.scene_name) or context.scene
+
+        if live_mode_active(scene):
+            backup = json.loads(scene[LIVE_BACKUP_KEY])
+            for path, value in backup.items():
+                try:
+                    owner, attr = _resolve_path(scene, path)
+                    setattr(owner, attr, value)
+                except (AttributeError, TypeError, ValueError) as ex:
+                    print(f"[TextureSharing] Live mode restore skipped {path}: {ex}")
+            del scene[LIVE_BACKUP_KEY]
+            self.report({'INFO'}, f"Live mode OFF: settings of '{scene.name}' restored")
+        else:
+            backup = {}
+            for path, value in LIVE_MODE_SETTINGS:
+                try:
+                    owner, attr = _resolve_path(scene, path)
+                    backup[path] = getattr(owner, attr)
+                    setattr(owner, attr, value)
+                except (AttributeError, TypeError, ValueError) as ex:
+                    print(f"[TextureSharing] Live mode skipped {path}: {ex}")
+            scene[LIVE_BACKUP_KEY] = json.dumps(backup)
+            self.report({'INFO'}, f"Live mode ON for '{scene.name}'")
+
+        for window in context.window_manager.windows:
+            for area in window.screen.areas:
+                area.tag_redraw()
+        return {'FINISHED'}
+
+
 op_classes = (
     TEXS_OT_ItemCreate,
     TEXS_OT_ItemDelete,
     TEXS_OT_DirUpdate,
+    TEXS_OT_LiveMode,
 )
 
 def register():
