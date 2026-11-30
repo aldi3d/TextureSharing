@@ -113,6 +113,11 @@ class TEXS_PG_camera_texshare_settings(bpy.types.PropertyGroup):
         default = 1,
         description = "Applies the current scene color management settings"
     )
+    srgb_encode : bpy.props.BoolProperty(
+        name = "srgb_encode",
+        default = False,
+        description = "Encode linear capture to sRGB on the GPU when 'Apply color management' is OFF (ignored when color management is ON to avoid double gamma)"
+    )
     capture_width : bpy.props.IntProperty(
         name = "Capture width",
         default = 1280,

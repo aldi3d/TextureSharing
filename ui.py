@@ -65,7 +65,11 @@ class TEXS_PT_camera_texshare( CameraButtonsPanel, Panel ):
             row.prop(settings, "backgroundTransparent", text="Transparency")
 
             row = layout.row(align=True)
-            row.prop(settings, "applyColorManagmentSettings", text="Apply color managment")
+            row.prop(settings, "applyColorManagmentSettings", text="Apply color management")
+
+            row = layout.row(align=True)
+            row.enabled = not settings.applyColorManagmentSettings
+            row.prop(settings, "srgb_encode", text="Linear to sRGB (when CM off)")
 
             row = layout.row(align=True)
             row.prop(settings, "isflipped", text="Flip texture")

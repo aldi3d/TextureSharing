@@ -3,6 +3,7 @@ import bpy
 import gpu
 import time
 import functools
+from mathutils import Matrix
 from gpu_extras.presets import draw_texture_2d
 
 import json
@@ -144,8 +145,9 @@ class FrameStats:
         self.reset()
 
 
-db_stats = {}  # dbID -> FrameStats
-db_refs = {}   # dbID -> CaptureRefs
+db_stats = {}      # dbID -> FrameStats
+db_refs = {}       # dbID -> CaptureRefs
+db_resources = {}  # dbID -> (offscreen, encoder)
 _overlay_handle = None
 
 
@@ -321,12 +323,82 @@ def stop_sender(dbID):
         bpy.types.SpaceView3D.draw_handler_remove(handle, 'WINDOW')
     db_stats.pop(dbID, None)
     db_refs.pop(dbID, None)
+    resources = db_resources.pop(dbID, None)
+    if resources is not None:
+        offscreen, encoder = resources
+        if encoder is not None:
+            encoder.free()
+        if offscreen is not None:
+            offscreen.free()
     sender = db_cameraInstances.pop(dbID, None)
     if sender is not None:
         sender.release()
 
 
-def texshare_capture(refs, space, offscreen, spyphonSender, frame_metadata_buffer, stats=None):
+class SrgbEncoder:
+    """Second render pass: linear float capture -> sRGB 8-bit texture (GPU only, no CPU cost).
+    Only needed when draw_view3d runs with do_color_management=False (scene-linear output).
+    When do_color_management=True, draw_view3d already applies Blender's full color management
+    (View Transform, Look, Exposure, Gamma, and sRGB display encoding), so encoding again
+    would double-gamma the image."""
+    _shader = None
+    _batch = None
+
+    def __init__(self):
+        self.out = None
+
+    def free(self):
+        if self.out is not None:
+            self.out.free()
+            self.out = None
+
+    @classmethod
+    def _ensure_shader(cls):
+        if cls._shader is not None:
+            return
+        from gpu_extras.batch import batch_for_shader
+        iface = gpu.types.GPUStageInterfaceInfo("texs_srgb_iface")
+        iface.smooth('VEC2', "uv")
+        info = gpu.types.GPUShaderCreateInfo()
+        info.vertex_in(0, 'VEC2', "pos")
+        info.vertex_out(iface)
+        info.push_constant('INT', "do_srgb")
+        info.sampler(0, 'FLOAT_2D', "image")
+        info.fragment_out(0, 'VEC4', "fragColor")
+        info.vertex_source(
+            "void main() { uv = pos * 0.5 + 0.5; gl_Position = vec4(pos, 0.0, 1.0); }")
+        info.fragment_source(
+            "void main() {\n"
+            "  vec4 c = texture(image, uv);\n"
+            "  vec3 l = clamp(c.rgb, 0.0, 1.0);\n"
+            "  vec3 s = mix(l * 12.92, 1.055 * pow(l, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, l));\n"
+            "  fragColor = vec4(do_srgb != 0 ? s : l, c.a);\n"
+            "}")
+        cls._shader = gpu.shader.create_from_info(info)
+        cls._batch = batch_for_shader(cls._shader, 'TRI_FAN',
+                                      {"pos": ((-1, -1), (1, -1), (1, 1), (-1, 1))})
+
+    def encode(self, src, srgb=True):
+        self._ensure_shader()
+        w, h = src.width, src.height
+        if self.out is None or self.out.width != w or self.out.height != h:
+            if self.out is not None:
+                self.out.free()
+            self.out = gpu.types.GPUOffScreen(w, h, format='RGBA8')
+        prev_blend = gpu.state.blend_get()
+        gpu.state.blend_set('NONE')
+        gpu.state.depth_test_set('NONE')
+        with self.out.bind():
+            gpu.state.active_framebuffer_get().clear(color=(0.0, 0.0, 0.0, 0.0))
+            self._shader.bind()
+            self._shader.uniform_int("do_srgb", 1 if srgb else 0)
+            self._shader.uniform_sampler("image", src.texture_color)
+            self._batch.draw(self._shader)
+        gpu.state.blend_set(prev_blend)
+        return self.out
+
+
+def texshare_capture(refs, space, offscreen, spyphonSender, frame_metadata_buffer, stats=None, encoder=None):
     context = bpy.context
     # The handler fires for EVERY 3D view redraw. Only render once: in the target view if it
     # is on screen, otherwise in whichever view draws first in this redraw cycle.
@@ -354,10 +426,21 @@ def texshare_capture(refs, space, offscreen, spyphonSender, frame_metadata_buffe
     dHEIGHT = guivars.capture_height
     applyCM = guivars.applyColorManagmentSettings
 
-    view_matrix = object.matrix_world.inverted()
+    depsgraph = context.evaluated_depsgraph_get()
+    eval_obj = object.evaluated_get(depsgraph)
 
-    projection_matrix = object.calc_matrix_camera(
-        context.evaluated_depsgraph_get(), x=dWIDTH, y=dHEIGHT)
+    # Strip scale and shear from the camera world transform (matching Blender's 3D Viewport).
+    # Passing a scaled camera matrix_world directly into draw_view3d scales camera view-space
+    # depth and breaks EEVEE light culling, shadows, DOF focus distance, and SSS radius.
+    loc, rot, _ = eval_obj.matrix_world.decompose()
+    view_matrix = Matrix.LocRotScale(loc, rot, None).inverted()
+
+    projection_matrix = eval_obj.calc_matrix_camera(
+        depsgraph,
+        x=dWIDTH,
+        y=dHEIGHT,
+        scale_x=scene.render.pixel_aspect_x,
+        scale_y=scene.render.pixel_aspect_y)
 
     offscreen.draw_view3d(
         scene,
@@ -368,16 +451,20 @@ def texshare_capture(refs, space, offscreen, spyphonSender, frame_metadata_buffe
         projection_matrix,
         do_color_management=applyCM,
         draw_background=not guivars.backgroundTransparent)
+    out = offscreen
+    if encoder is not None:
+        # Never apply sRGB gamma on top of do_color_management=True (would double-encode)
+        out = encoder.encode(offscreen, guivars.srgb_encode and not applyCM)
     t_render = time.perf_counter()
 
     if showPreview:
         gpu.state.depth_test_set("NONE")
-        spyphonSender.draw_texture(offscreen, (10, 10), dWIDTH / 4, dHEIGHT / 4)
+        spyphonSender.draw_texture(out, (10, 10), dWIDTH / 4, dHEIGHT / 4)
 
     #if spyphonSender.can_memory_buffer() == True:
     #    spyphonSender.write_memory_buffer(camera.name, buffer, len(buffer))
 
-    spyphonSender.send_texture(offscreen, dWIDTH, dHEIGHT, isFlipped)
+    spyphonSender.send_texture(out, dWIDTH, dHEIGHT, isFlipped)
 
     if stats is not None:
         t_end = time.perf_counter()
@@ -388,77 +475,147 @@ def texshare_capture(refs, space, offscreen, spyphonSender, frame_metadata_buffe
                          sender_target_fps(guivars, scene), log=guivars.log_stats)
 
           
+def _find_view3d_space(workspace_name, context):
+    """Find a SpaceView3D from the requested workspace, falling back to the active screen
+    or any workspace that has a 3D Viewport."""
+    ws = bpy.data.workspaces.get(workspace_name)
+    candidates = []
+    if ws is not None:
+        candidates.extend(ws.screens)
+    if context.window and context.window.screen:
+        candidates.append(context.window.screen)
+    for other_ws in bpy.data.workspaces:
+        candidates.extend(other_ws.screens)
+
+    seen = set()
+    for screen in candidates:
+        if screen is None or screen.as_pointer() in seen:
+            continue
+        seen.add(screen.as_pointer())
+        for area in screen.areas:
+            if area.type == 'VIEW_3D':
+                for space in area.spaces:
+                    if space.type == 'VIEW_3D':
+                        return space
+    return None
+
+
+def _resolve_camera_object(cam, context, scene):
+    obj = getattr(context, "object", None)
+    if obj is not None and obj.type == 'CAMERA' and obj.data == cam:
+        return obj
+    if scene is not None:
+        for o in scene.objects:
+            if o.type == 'CAMERA' and o.data == cam:
+                return o
+    for o in bpy.data.objects:
+        if o.type == 'CAMERA' and o.data == cam:
+            return o
+    return None
+
+
 # main function called when the settings 'enable' property is changed
 def texshare_send(self, context):
     global db_drawHandle
     global db_cameraInstances
-    
-    guivars = context.camera.TEXS_share
-    
+
+    guivars = self
+    cam = getattr(context, "camera", None) or self.id_data
+
     # my database ID
     dbID = guivars.dbID
-    
+
     # if streaming has been enabled and no id has yet been stored in the db
     if guivars.enable == 1 and dbID not in db_drawHandle:
+        mySpace = _find_view3d_space(guivars.workspace, context)
+        if mySpace is None:
+            print("[TextureSharing] No 3D Viewport found; cannot start sender.")
+            guivars.enable = False
+            return
+
+        # Keep workspace name valid if the configured one does not exist
+        if guivars.workspace not in bpy.data.workspaces and context.workspace is not None:
+            guivars.workspace = context.workspace.name
+
+        # Resolve scene & view layer safely so switching scenes or creating cameras in
+        # renamed scenes never hits KeyError('Scene') or renders the wrong scene.
+        active_scene = context.scene or (context.window.scene if context.window else None)
+        saved_scene = bpy.data.scenes.get(guivars.scene)
+        cam_obj_active = _resolve_camera_object(cam, context, active_scene)
+
+        if active_scene is not None and cam_obj_active is not None and cam_obj_active.name in active_scene.objects:
+            myScene = active_scene
+        elif saved_scene is not None and any(o.type == 'CAMERA' and o.data == cam for o in saved_scene.objects):
+            myScene = saved_scene
+        else:
+            owner_scene = next(
+                (s for s in bpy.data.scenes if any(o.type == 'CAMERA' and o.data == cam for o in s.objects)),
+                None,
+            )
+            myScene = owner_scene or active_scene or bpy.data.scenes[0]
+
+        cam_obj = _resolve_camera_object(cam, context, myScene)
+        if cam_obj is None:
+            print(f"[TextureSharing] No camera object found for '{cam.name}'; cannot start sender.")
+            guivars.enable = False
+            return
+
+        if myScene == active_scene and context.view_layer is not None:
+            myLayer = myScene.view_layers.get(guivars.layer) or context.view_layer
+        else:
+            myLayer = myScene.view_layers.get(guivars.layer) or myScene.view_layers[0]
+
+        guivars.scene = myScene.name
+        guivars.layer = myLayer.name
+
         # first we create a unique identifier for the reference db dicts
         dbID = str(uuid.uuid1())
-        updateDraw = False
-        
+
         dWIDTH = guivars.capture_width
         dHEIGHT = guivars.capture_height
-        
+
         # create a new spout sender instance
-        fbSender = FrameBufferSharingServer.create(context.camera.name, guivars.streaming_type, guivars.steady_stream)
+        fbSender = FrameBufferSharingServer.create(cam.name, guivars.streaming_type, guivars.steady_stream)
         fbSender.setup()
 
-        #if spyphonSender.can_memory_buffer() == True:
-        ##    spyphonSender.create_memory_buffer(context.camera.name, 1024)
+        # Create offscreen render target.
+        # Only use RGBA16F + SrgbEncoder when capturing linear (do_color_management=False)
+        # with manual sRGB encoding; otherwise draw_view3d already outputs display-encoded
+        # sRGB directly into RGBA8 without an extra GPU pass.
+        use_linear_encoder = (not guivars.applyColorManagmentSettings) and guivars.srgb_encode
+        if use_linear_encoder:
+            offscreen = gpu.types.GPUOffScreen(dWIDTH, dHEIGHT, format='RGBA16F')
+            encoder = SrgbEncoder()
+        else:
+            offscreen = gpu.types.GPUOffScreen(dWIDTH, dHEIGHT, format='RGBA8')
+            encoder = None
 
-        # create a off screen renderer
-        offscreen = gpu.types.GPUOffScreen(dWIDTH, dHEIGHT)
-
-        mySpace = context.space_data
-        myRegion = context.region
- 
-        for area in bpy.data.workspaces[guivars.workspace].screens[0].areas:
-            if area.type == 'VIEW_3D':
-                myRegion = area.regions[0]
-                for spaces in area.spaces:
-                    if spaces.type == 'VIEW_3D':
-                        mySpace = spaces
-
-        myScene = bpy.data.scenes[guivars.scene]
-        myLayer = myScene.view_layers[guivars.layer]
-
-        myCurrentScene = bpy.context.window.scene
-        myCurrentLayer = bpy.context.window.view_layer
-
-        # quickly open the to be rendered scene and layer to avoid a crash of blender
-        bpy.context.window.scene = myScene
-        bpy.context.window.view_layer = myLayer
-
-        bpy.context.window.scene = myCurrentScene
-        bpy.context.window.view_layer = myCurrentLayer
+        if context.window is not None:
+            myCurrentScene = context.window.scene
+            myCurrentLayer = context.window.view_layer
+            if myScene != myCurrentScene or myLayer != myCurrentLayer:
+                # quickly open the to be rendered scene and layer to avoid a crash of blender
+                context.window.scene = myScene
+                context.window.view_layer = myLayer
+                context.window.scene = myCurrentScene
+                context.window.view_layer = myCurrentLayer
 
         frame_metadata_buffer = FrameMetDataBuffer("test")
 
         # collect all the arguments to pass to the draw handler
-        refs = CaptureRefs(dbID, context.camera, context.object, myScene, myLayer)
-        stats = FrameStats(context.camera.name, guivars.streaming_type)
+        refs = CaptureRefs(dbID, cam, cam_obj, myScene, myLayer)
+        stats = FrameStats(cam.name, guivars.streaming_type)
         db_stats[dbID] = stats
         db_refs[dbID] = refs
+        db_resources[dbID] = (offscreen, encoder)
         ensure_overlay()
-        args = (refs, mySpace, offscreen, fbSender, frame_metadata_buffer, stats)
-        
-        # frameHandler = frame_metadata(context.camera.name, frame_metadata_buffer)
-        # bpy.app.handlers.depsgraph_update_post.append(frameHandler)
+        args = (refs, mySpace, offscreen, fbSender, frame_metadata_buffer, stats, encoder)
 
-        # instantiate the draw handler, 
+        # instantiate the draw handler,
         # using the texshare_capture function defined above
         drawhandle = bpy.types.SpaceView3D.draw_handler_add(texshare_capture, args, 'WINDOW', 'POST_PIXEL')
-        
+
         # store the references inside the db-dicts
-        #db_frameHandle[dbID] = frameHandler
         db_drawHandle[dbID] = drawhandle
         db_cameraInstances[dbID] = fbSender
 
@@ -466,22 +623,21 @@ def texshare_send(self, context):
         if guivars.streaming_type == 'SPOUT':
             def scene_fps(r=refs):
                 scn = bpy.data.scenes.get(r.scene_name)
-                cam = r.camera()
-                if scn is None or cam is None:
+                c = r.camera()
+                if scn is None or c is None:
                     return 30.0
-                return sender_target_fps(cam.TEXS_share, scn)
+                return sender_target_fps(c.TEXS_share, scn)
             def still_enabled(r=refs):
-                cam = r.camera()
-                return r.dbID in db_drawHandle and cam is not None and cam.TEXS_share.enable
+                c = r.camera()
+                return r.dbID in db_drawHandle and c is not None and c.TEXS_share.enable
             tick = redraw_timer_call(mySpace, scene_fps, still_enabled)
             bpy.app.timers.register(tick)
-        
+
     # if streaming has been disabled and my ID is still stored in the db
     if guivars.enable == 0 and dbID in db_drawHandle:
-        #bpy.app.handlers.depsgraph_update_post.remove(db_frameHandle[dbID])
         stop_sender(dbID)
-        dbID == "off"
-    
+        dbID = "off"
+
     # store the database ID again inside the settings
     guivars.dbID = dbID
 
@@ -538,7 +694,7 @@ def texshare_receive(self, context):
         #removing my ID
         db_writeTimerHandle.pop(dbID, None)
         db_clientInstances.pop(dbID, None)
-        dbID == "off"
+        dbID = "off"
 
 
     # store the database ID again inside the settings
