@@ -63,22 +63,45 @@ See the current limitation above under **State of Development**
 
 For sharing you need a **Camera** object.
 
-The plugin adds a panel to the **Camera** properties called 'Share texture'. The following properties are available:
+The plugin adds a panel to the **Camera** properties called **Share Texture** (along with a **Performance** sub-panel). The following properties are available:
 
 ![Panel](./documentation/panel.png)
 
-* The streaming type (NDI, Spout, Syphon or OMT)
-* The sender (also known as server) name is default set to the camera name.
-* use color management (recommended).
-* render transparent background. (⚠️ seems to work only for 'Display in solid mode')
-* vertical flip of the output texture.
-* show preview inside viewport.
-* steady stream (NDI and OMT only): keep resending the last frame at the scene frame rate while the viewport is idle. Otherwise a frame is only sent when the viewport redraws.
-* capture/streaming resolution.
-* chose a workspace with the desired render / shading preferences.
-* chose a scene and layer setup to render.
+* **Streaming Type:** choose between Spout / Syphon, NDI, or OMT.
+* **Sender name:** defaults to the camera datablock name.
+* **Transparency:** render transparent background. (⚠️ depends on scene `Film > Transparent` and shading mode)
+* **Apply color management (recommended):** applies Blender's active View Transform (`AgX`, `Filmic`, `Standard`, etc.), Look, Exposure, Gamma, and Display Device so the stream matches the 3D Viewport.
+* **Linear to sRGB (when CM off):** optional GPU linear-to-sRGB pass (`RGBA16F` → `RGBA8`), only active when *Apply color management* is turned off (disabled automatically when color management is on to avoid double gamma).
+* **Flip texture:** vertical flip of the output texture (handled on the GPU by Spout's `bInvert`).
+* **Show Preview:** draw a small preview of the outgoing texture inside the 3D Viewport.
+* **Steady stream (NDI and OMT only):** keep resending the last frame at the scene frame rate while the viewport is idle. Otherwise a frame is only sent when the viewport redraws.
+* **Capture width / height:** capture/streaming resolution in pixels.
+* **Shading:** choose a workspace with the desired 3D Viewport shading preferences (automatically falls back to the active screen if unavailable). Scene and View Layer are resolved automatically from the camera's active/owning scene.
+
+#### Performance Sub-Panel (editable while streaming)
+
+* **Target FPS (Spout):** target frame rate maintained by an absolute-clock redraw timer while the viewport is idle (`0` = use scene FPS).
+* **Viewport Stats:** toggles a bottom-left HUD overlay showing live FPS vs target, per-stage timings (`render` / `read` / `send`), frame budget, worst frame, resolution, and total frames sent.
+* **Console Log:** opt-in periodic timing log printed to the system console every 2 seconds.
+* **Live Mode:** one-click toggle that applies a lightweight EEVEE & playback preset (`FRAME_DROP`, simplified subdivisions/particles/volumes, reduced TAA/shadow samples) and stores the original scene settings so they can be restored when turned off.
 
 You should be able to create as many **Cameras** and share textures as you wish.
+
+## Improvements & Fixes (Custom Fork)
+
+Recent improvements and bug fixes added on top of upstream `maybites/TextureSharing`:
+
+* **Fixed EEVEE Light Clipping & Camera Scale Bug:** Stripped scale and shear from the camera world matrix (`decompose()` → `Matrix.LocRotScale(loc, rot, None).inverted()`) and passed render pixel aspect to `calc_matrix_camera`. Previously, cameras parented to scaled rigs/empties scaled view-space depth and broke EEVEE light culling, shadows, DOF focus distance, and Subsurface Scattering radius.
+* **Fixed Color Space / Double-Gamma Washout:** Removed double sRGB encoding when `Apply color management` is enabled. Color-managed captures now render directly to `RGBA8` (matching Blender's viewport with zero extra GPU pass), while `SrgbEncoder` (`RGBA16F` → `RGBA8`) is only used when capturing linear (`Apply color management` OFF + `Linear to sRGB` ON).
+* **Safe Cross-Scene & Workspace Switching:** Automatically resolves the camera's active/owning Scene, View Layer, and 3D Viewport fallback instead of crashing with `KeyError('Scene')` on renamed scenes or workspaces without a 3D View. Toggling `enable` also works safely from Python/OSC scripts.
+* **Spout Performance & Low-Latency Pipeline:**
+  * Renders only once per redraw cycle (in the target 3D view) instead of once per open viewport.
+  * Added an absolute-clock redraw timer so Spout keeps streaming steadily at target/scene FPS while idle.
+  * Offloaded vertical flip to Spout's `bInvert`, eliminating redundant NumPy flip/flatten/copy overhead.
+* **Performance Sub-Panel, Viewport Stats Overlay & Live Mode:** Added live FPS/timing HUD overlay, editable `Target FPS`, opt-in console logging, and restorable `Live Mode` EEVEE preset.
+* **Stability & GPU Resource Cleanup:**
+  * Resolved Camera/Object/Scene/ViewLayer by name each frame (`CaptureRefs`) to eliminate `ReferenceError` spam after undo, file reload, or object deletion.
+  * Explicitly `.free()` `GPUOffScreen` and `SrgbEncoder` GPU targets on sender stop/addon unregister, and fixed `dbID = "off"` reset typo.
 
 ### Receiving Shared Textures
 
